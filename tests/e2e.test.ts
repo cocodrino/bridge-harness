@@ -95,8 +95,9 @@ class Pi {
   private tool?: { execute(id: string, params: unknown): Promise<{ content: { text: string }[] }> };
   async start() {
     Object.assign(process.env, { BRIDGE_NATS_URL: env.BRIDGE_NATS_URL, BRIDGE_PROJECT: PROJECT, BRIDGE_AGENT_ID: "e2e-pi" });
-    // Not a static import: the module reads BRIDGE_NATS_URL when it loads.
-    const { default: extension } = await import("../packages/bridge-harness-pi/src/index.ts");
+    // The module reads BRIDGE_NATS_URL when it loads, so load it now. The query gives us our
+    // own copy: test files share modules, and another one may have loaded it already.
+    const { default: extension } = await import("../packages/bridge-harness-pi/src/index.ts?e2e");
     extension({
       on: (event: string, handler: () => unknown) => this.handlers.set(event, handler),
       registerTool: (tool: Pi["tool"]) => (this.tool = tool),
