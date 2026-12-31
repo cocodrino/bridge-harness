@@ -80,7 +80,16 @@ function loadNats(): { connect: (opts: Record<string, unknown>) => Promise<NatsC
 
 const { connect } = loadNats();
 
-const NATS_URL = process.env.BRIDGE_NATS_URL ?? "nats://localhost:4222";
+// nats.js ignores credentials in the URL, so they are passed separately. That also keeps
+// them out of the address we print.
+const { NATS_URL, NATS_CREDENTIALS } = (() => {
+  const raw = process.env.BRIDGE_NATS_URL || "nats://localhost:4222";
+  const { protocol, username, password, host } = new URL(raw.includes("://") ? raw : `nats://${raw}`);
+  return {
+    NATS_URL: `${protocol}//${host}`,
+    NATS_CREDENTIALS: username ? { user: decodeURIComponent(username), pass: decodeURIComponent(password) } : {},
+  };
+})();
 const PRESENCE_INTERVAL_MS = 30_000;
 
 // nats.js gives up after 10 reconnect attempts by default and closes the connection.
@@ -88,6 +97,7 @@ const PRESENCE_INTERVAL_MS = 30_000;
 // Retry forever — an idle reconnect loop costs nothing and there is no other transport.
 const NATS_CONNECT_OPTIONS = {
   servers: NATS_URL,
+  ...NATS_CREDENTIALS,
   maxReconnectAttempts: -1,
   reconnectTimeWait: 2_000,
   waitOnFirstConnect: true,
@@ -206,94 +216,41 @@ interface InboxMessage {
   timestamp: number;
 }
 
-// ---- Agent spawning (self-contained; mirrors src/spawn/* on the Claude side) ----
-// Duplicated here on purpose: this package ships standalone and must not import from the
-// repo's src/. Same reason getProject/generateAgentId are duplicated above.
-
-type SpawnBackend = "cmux" | "tmux" | "zellij" | "emulator";
-
-interface SpawnCapability {
-  backend: SpawnBackend;
-  canSpawnTab: boolean;
+// ---- Agent spawning: delegated to the Rust `bridge-harness` CLI ----
+// The Pi extension is a host-bound TypeScript API (ExtensionAPI) and cannot be
+// ported to Rust. Its spawn logic therefore lives in the Rust core
+// (`bridge-harness spawn`), and this shim just shells out to it. The Rust
+// side owns the capability probe, the single-line startup prompt, shell
+// quoting, and the cmux/tmux/zellij backends — one source of truth.
+interface SpawnResult {
+  spawned: boolean;
+  backend: "cmux" | "tmux" | "zellij" | "emulator";
   detail: string;
+  manualCommand?: string;
+  shell: string;
 }
 
-// Detect pane-controller -> emulator (specific -> generic), NEVER the reverse: cmux is
-// layered on top of ghostty, so the same env exposes TERM_PROGRAM=ghostty AND
-// CMUX_SOCKET_PATH. Checking the emulator first would wrongly report "cannot spawn".
-function probeSpawnCapability(env: NodeJS.ProcessEnv = process.env): SpawnCapability {
-  if (env.CMUX_SOCKET_PATH) {
-    const bin = env.CMUX_BUNDLED_CLI_PATH ?? "cmux";
-    return { backend: "cmux", canSpawnTab: true, detail: `cmux via ${bin}` };
-  }
-  if (env.TMUX) return { backend: "tmux", canSpawnTab: true, detail: "tmux via new-window" };
-  if (env.ZELLIJ) return { backend: "zellij", canSpawnTab: true, detail: "zellij via new-pane" };
-  const emu = env.TERM_PROGRAM ?? env.TERM ?? "unknown";
-  return { backend: "emulator", canSpawnTab: false, detail: `no pane controller (emulator: ${emu})` };
-}
-
-// The startup prompt MUST be a single line — it gets typed into a terminal, and a newline
-// would fire Enter mid-command.
-function buildStartupPrompt(name: string, task: string, requester: string, requesterDisplay?: string): string {
-  const reportTo = requesterDisplay?.trim() ? `${requesterDisplay.trim()} (agent:${requester})` : `agent:${requester}`;
-  return (
-    `You are joining a shared agent bridge as "${name}". ` +
-    `Get online first: (1) activate bridge comms using the agent-bridge skill / bridge tool; ` +
-    `(2) claim your handle by calling set_name "${name}"; ` +
-    `(3) DM ${reportTo} to confirm you are active — send to="agent:${requester}" message="${name} online, ready". ` +
-    `Then do this task and report progress and the final result back to ${reportTo} over the bridge: ${task}`
-  );
-}
-
-function shSingleQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-interface AgentCommand { argv: string[]; shell: string; prompt: string; label: string; }
-
-function buildAgentCommand(tool: "pi" | "claude", name: string, task: string, requester: string, requesterDisplay?: string): AgentCommand {
-  const prompt = buildStartupPrompt(name, task, requester, requesterDisplay);
-  const argv = [tool, prompt];
-  const shell = `${argv[0]} ${argv.slice(1).map(shSingleQuote).join(" ")}`;
-  return { argv, shell, prompt, label: name };
-}
-
-interface SpawnResult { spawned: boolean; backend: SpawnBackend; detail: string; manualCommand?: string; }
-
-// Always returns a result — degrades to the manual command on any failure or an
-// unsupported host instead of throwing.
-function spawnAgentTab(cmd: AgentCommand, env: NodeJS.ProcessEnv = process.env): SpawnResult {
+function spawnAgentViaRust(
+  tool: "pi" | "claude",
+  name: string,
+  task: string,
+  requester: string,
+  requesterDisplay?: string,
+): SpawnResult {
   const { execFileSync } = require("node:child_process");
-  const run = (file: string, args: string[]): string =>
-    execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  const cap = probeSpawnCapability(env);
-  const manual = (detail: string): SpawnResult => ({ spawned: false, backend: cap.backend, detail, manualCommand: cmd.shell });
-
-  if (!cap.canSpawnTab) return manual(`${cap.detail} — run this command in a new tab yourself`);
-
-  try {
-    if (cap.backend === "cmux") {
-      const bin = env.CMUX_BUNDLED_CLI_PATH ?? "cmux";
-      const out = run(bin, ["new-pane", "--type", "terminal", "--direction", "down", "--focus", "true"]);
-      const ref = /surface:\d+/.exec(out)?.[0];
-      if (!ref) return manual(`cmux new-pane returned no surface ref (${out.trim()}) — run it yourself`);
-      run(bin, ["send", "--surface", ref, cmd.shell]);
-      run(bin, ["send-key", "--surface", ref, "Enter"]);
-      return { spawned: true, backend: "cmux", detail: `opened cmux pane ${ref} running "${cmd.label}"` };
-    }
-    if (cap.backend === "tmux") {
-      run("tmux", ["new-window", "-n", cmd.label, cmd.shell]);
-      return { spawned: true, backend: "tmux", detail: `opened tmux window "${cmd.label}"` };
-    }
-    if (cap.backend === "zellij") {
-      run("zellij", ["run", "--name", cmd.label, "--", ...cmd.argv]);
-      return { spawned: true, backend: "zellij", detail: `opened zellij pane "${cmd.label}"` };
-    }
-    return manual(`${cap.detail} — run this command yourself`);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return manual(`could not spawn a tab (${msg}) — run this command yourself`);
-  }
+  const out = execFileSync(
+    "bridge-harness",
+    [
+      "spawn",
+      "--tool", tool,
+      "--name", name,
+      "--task", task,
+      "--requester", requester,
+      ...(requesterDisplay ? ["--requester-display", requesterDisplay] : []),
+    ],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  return JSON.parse(out) as SpawnResult;
 }
 
 export default function bridgeExtension(pi: ExtensionAPI) {
@@ -305,6 +262,8 @@ export default function bridgeExtension(pi: ExtensionAPI) {
   let sub = makeSubjects(project);
 
   let nc: NatsConnection | null = null;
+  // `nc` stays set while nats.js retries, so it can't tell an outage from being online.
+  let connected = false;
   // Every NATS subscription we hold, so we can tear them down when switching bridges.
   let trackedSubs: Subscription[] = [];
   // Extra DM aliases (memorable names) this agent also answers to, set via set_name.
@@ -504,9 +463,13 @@ export default function bridgeExtension(pi: ExtensionAPI) {
     (async () => {
       for await (const status of conn.status()) {
         if (status.type === "reconnect") {
+          connected = true;
           console.error("[bridge-harness-pi] Reconnected to NATS — re-announcing identity.");
+          // Any "leave" sent during the outage was missed; live peers answer the roll call.
+          roster.clear();
           try { announceIdentity(); } catch {}
         } else if (status.type === "disconnect") {
+          connected = false;
           console.error("[bridge-harness-pi] Lost the NATS connection — retrying until it returns.");
         }
       }
@@ -516,6 +479,7 @@ export default function bridgeExtension(pi: ExtensionAPI) {
   pi.on("session_start", async () => {
     try {
       nc = await connect(NATS_CONNECT_OPTIONS);
+      connected = true;
       watchConnectionStatus(nc);
 
       // Register identity
@@ -541,8 +505,8 @@ export default function bridgeExtension(pi: ExtensionAPI) {
       console.error(
         `[bridge-harness-pi] Could not reach NATS at ${NATS_URL}.\n` +
         (isLocal
-          ? `No server appears to be running. Start one (JetStream is required for DM durability):\n` +
-            `  nats-server -js\n` +
+          ? `No server appears to be running. Start one (JetStream is required for reliable Claude Code wakes):\n` +
+            `  nats-server -js -a 127.0.0.1\n` +
             `Or launch the Claude Code side — it auto-starts NATS for both agents:\n` +
             `  bridge-harness-mcp\n`
           : `Check the server is up and reachable, or override BRIDGE_NATS_URL.\n`) +
@@ -643,8 +607,17 @@ export default function bridgeExtension(pi: ExtensionAPI) {
       }
 
       if (action === "spawn_agent" && tool && name && task) {
-        const cmd = buildAgentCommand(tool, name.trim(), task, agentId, displayName);
-        const result = spawnAgentTab(cmd);
+        let result: SpawnResult;
+        try {
+          result = spawnAgentViaRust(tool, name.trim(), task, agentId, displayName);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const summary = {
+            ok: false, spawned: false, backend: "emulator", detail: `bridge-harness CLI failed: ${msg}`,
+            note: "Spawning needs the bridge-harness CLI on PATH. Install it with `npm install -g @cocodrino/bridge-harness` and retry.",
+          };
+          return { content: [{ type: "text", text: JSON.stringify(summary, null, 2) }], details: summary };
+        }
         const summary = result.spawned
           ? { ok: true, spawned: true, agent: name, backend: result.backend, detail: result.detail,
               note: `"${name}" will set_name and DM you (${agentId}) when active. Use action=read to catch it.` }
@@ -654,10 +627,17 @@ export default function bridgeExtension(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: JSON.stringify(summary, null, 2) }], details: summary };
       }
 
-      if (!nc) {
+      // The roster is only a local cache: without this an outage reads as "nobody is online".
+      const needsBroker = action === "send" || action === "list_agents";
+      if (!nc || (needsBroker && !connected)) {
+        const error = {
+          ...(action === "send" ? { ok: false } : {}),
+          connected: false,
+          error: "Not connected to NATS. The bridge is down, so who is online is unknown; it reconnects automatically. Try again later.",
+        };
         return {
-          content: [{ type: "text", text: JSON.stringify({ error: "Not connected to NATS" }) }],
-          details: { error: "Not connected to NATS" },
+          content: [{ type: "text", text: JSON.stringify(error) }],
+          details: error,
         };
       }
 
@@ -694,19 +674,21 @@ export default function bridgeExtension(pi: ExtensionAPI) {
       }
 
       if (action === "send" && to && message) {
-        const [type, target] = to.split(":");
+        // A bare "<agentId>" is a DM, same as on the MCP side.
+        const [type, target] = to.includes(":") ? to.split(":") : ["agent", to];
         // Resolve a set_name alias to the recipient's real agentId before publishing (mirrors
         // the Claude side): a DM to bridge.dm.<alias> lands in the inbox but never wakes the
         // peer, since the rewake path only watches bridge.dm.<agentId>.
-        const dmTarget = type === "agent" ? (resolveAgent(target)?.agentId ?? target) : target;
-        const subject = type === "room" ? sub.room(target) : sub.dm(dmTarget);
+        const recipient = type === "room" ? undefined : resolveAgent(target);
+        const subject = type === "room" ? sub.room(target) : sub.dm(recipient?.agentId ?? target);
         nc.publish(subject, encode({ from: agentId, content: message, timestamp: Date.now() }));
-        // NATS core publish always "succeeds" even with no subscriber. Warn when we can't
-        // see the recipient so the agent doesn't assume a dropped message was delivered.
-        const unknownRecipient = type === "agent" && !resolveAgent(target);
+        // `ok` only means published: NATS accepts messages nobody receives.
         const result: Record<string, unknown> = { ok: true, sent: to, from: agentId };
-        if (unknownRecipient) {
-          result.warning = `"${target}" is not visible on the bridge. Verify the agentId with list_agents; if wrong or offline, the message was dropped (no persistence).`;
+        if (type !== "room") {
+          result.recipientVisible = recipient !== undefined;
+          if (!recipient) {
+            result.warning = `"${target}" is not visible on the bridge, so assume it will not get this message: DMs are not kept for agents that are offline. Check the agentId with list_agents and resend.`;
+          }
         }
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
@@ -722,9 +704,10 @@ export default function bridgeExtension(pi: ExtensionAPI) {
           rooms: [...a.rooms],
           aliases: [...a.aliases],
         }));
+        const result = { connected: true, self: agentId, agents };
         return {
-          content: [{ type: "text", text: JSON.stringify(agents, null, 2) }],
-          details: { agents },
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          details: result,
         };
       }
 

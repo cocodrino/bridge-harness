@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = ["crates/bridge-core", "."]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/cocodrino/bridge-harness"
+
+[workspace.dependencies]
+bridge-core = { path = "crates/bridge-core" }
+tokio = { version = "1", features = ["full"] }
+async-nats = "0.53"
+serde = { version = "1", features = ["derive"] }
+# preserve_order: setup rewrites the user's Claude Code config files.
+serde_json = { version = "1", features = ["preserve_order"] }
+futures-util = "0.3"
+libc = "0.2"
+percent-encoding = "2"
+
+[package]
+name = "bridge-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Real-time NATS bridge for AI agent communication — connects Claude Code and Pi"
+
+[[bin]]
+name = "bridge-harness"
+path = "src/bin/bridge-harness.rs"
+
+[[bin]]
+name = "bridge-harness-mcp"
+path = "src/bin/bridge-harness-mcp.rs"
+
+[[bin]]
+name = "bridge-rewake"
+path = "src/bin/bridge-rewake.rs"
+
+[[bin]]
+name = "bridge-harness-setup"
+path = "src/bin/bridge-harness-setup.rs"
+
+[[bin]]
+name = "bridge-harness-skills"
+path = "src/bin/bridge-harness-skills.rs"
+
+[dependencies]
+bridge-core.workspace = true
+tokio.workspace = true
+async-nats.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+
+[profile.release]
+strip = true
+lto = "thin"

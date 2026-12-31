@@ -1,0 +1,47 @@
+{
+	"name": "@cocodrino/bridge-harness",
+	"version": "0.4.0",
+	"description": "Real-time NATS bridge for AI agent communication — connects Claude Code and Pi with zero user intervention",
+	"type": "module",
+	"author": "cocodrino",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/cocodrino/bridge-harness.git",
+		"directory": "npm/bridge-harness"
+	},
+	"homepage": "https://github.com/cocodrino/bridge-harness#readme",
+	"keywords": [
+		"ai-agents",
+		"claude-code",
+		"pi-agent",
+		"nats",
+		"mcp",
+		"multi-agent",
+		"bridge"
+	],
+	"engines": {
+		"node": ">=18.0.0"
+	},
+	"bin": {
+		"bridge-harness": "bin/bridge-harness.js",
+		"bridge-harness-mcp": "dist/mcp-server/index.js",
+		"bridge-harness-setup": "bin/bridge-harness-setup.js",
+		"bridge-harness-skills": "bin/bridge-harness-skills.js"
+	},
+	"files": [
+		"bin/",
+		"dist/",
+		"hooks/",
+		"launch.js"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"optionalDependencies": {
+		"@cocodrino/bridge-harness-darwin-arm64": "0.4.0",
+		"@cocodrino/bridge-harness-darwin-x64": "0.4.0",
+		"@cocodrino/bridge-harness-linux-arm64": "0.4.0",
+		"@cocodrino/bridge-harness-linux-x64": "0.4.0"
+	}
+}
