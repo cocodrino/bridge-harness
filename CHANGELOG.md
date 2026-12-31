@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- Pi no longer crashes with `CONNECTION_CLOSED` when NATS closes the connection for good,
+  for example because its password changed. The bridge tool now says that the session has to
+  be restarted. Thanks to @ai-janitor
+  ([#10](https://github.com/cocodrino/bridge-harness/pull/10)).
+
 ## 0.4.0
 
 bridge-harness is now written in Rust. It ships as native binaries for Linux and macOS
