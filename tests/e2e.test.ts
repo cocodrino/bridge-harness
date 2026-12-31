@@ -18,7 +18,7 @@ const env = { ...process.env, BRIDGE_NATS_URL: `nats://bridge:s3cr%40t@127.0.0.1
 
 interface Inbox { from: string; content: string }
 interface Roster { connected: boolean; self?: string; agents?: { agentId: string; rooms: string[] }[]; error?: string }
-interface Sent { ok: boolean; recipientVisible?: boolean; connected?: boolean }
+interface Sent { ok: boolean; recipientVisible?: boolean; connected?: boolean; error?: string }
 
 async function eventually<T>(get: () => T | Promise<T>, done: (value: T) => boolean, ms = 10_000): Promise<T> {
   const deadline = Date.now() + ms;
@@ -30,8 +30,8 @@ async function eventually<T>(get: () => T | Promise<T>, done: (value: T) => bool
   return value;
 }
 
-function startBroker() {
-  return Bun.spawn(["nats-server", "-js", "-a", "127.0.0.1", "-p", String(PORT), "--user", "bridge", "--pass", "s3cr@t", "-sd", join(tmp, "js")], {
+function startBroker(password = "s3cr@t") {
+  return Bun.spawn(["nats-server", "-js", "-a", "127.0.0.1", "-p", String(PORT), "--user", "bridge", "--pass", password, "-sd", join(tmp, "js")], {
     stdout: "ignore",
     stderr: "ignore",
   });
@@ -232,6 +232,21 @@ describe("bridge", () => {
     expect((await eventually(roster, (r) => r.connected && r.agents!.length > 0)).agents!.map((a) => a.agentId)).toEqual(["e2e-pi"]);
     const back = await eventually(() => pi.call<Roster>("list_agents"), (r) => r.connected && r.agents!.length > 0);
     expect(back.agents!.map((a) => a.agentId)).toEqual(["e2e-mcp"]);
+  }, 40_000);
+
+  test("Pi survives NATS closing the connection for good, and says to restart", async () => {
+    broker.kill("SIGKILL");
+    await broker.exited;
+    // nats.js stops retrying when the server keeps rejecting its credentials.
+    broker = startBroker("changed");
+    await brokerReady();
+    const send = () => pi.call<Sent>("send", { to: "agent:e2e-mcp", message: "x" });
+    expect(await eventually(send, (r) => r.error?.includes("restart") ?? false, 20_000)).toEqual({
+      ok: false,
+      connected: false,
+      error: expect.stringContaining("restart this session"),
+    });
+    await pi.stop();
   }, 40_000);
 });
 

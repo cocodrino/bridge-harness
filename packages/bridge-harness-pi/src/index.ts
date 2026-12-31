@@ -277,6 +277,13 @@ export default function bridgeExtension(pi: ExtensionAPI) {
   let nc: NatsConnection | null = null;
   // `nc` stays set while nats.js retries, so it can't tell an outage from being online.
   let connected = false;
+  // Set once nats.js stops retrying, e.g. because the server rejects our credentials.
+  let gaveUp = false;
+  const notConnectedError = () =>
+    "Not connected to NATS. The bridge is down, so who is online is unknown; " +
+    (gaveUp
+      ? "it will not reconnect by itself. Check the NATS server and BRIDGE_NATS_URL, then restart this session."
+      : "it reconnects automatically. Try again later.");
   // Every NATS subscription we hold, so we can tear them down when switching bridges.
   let trackedSubs: Subscription[] = [];
   // Extra DM aliases (memorable names) this agent also answers to, set via set_name.
@@ -496,14 +503,20 @@ export default function bridgeExtension(pi: ExtensionAPI) {
           console.error("[bridge-harness-pi] Lost the NATS connection — retrying until it returns.");
         }
       }
-    })().catch(() => {}).finally(() => {
+    })().catch(() => {});
+    // Not tied to the loop above: nats.js leaves a waiting status() iterator hanging on close.
+    void conn.closed().then(() => {
       if (nc !== conn) return;
       nc = null;
+      connected = false;
+      gaveUp = true;
       stopPresenceHeartbeat();
+      console.error("[bridge-harness-pi] NATS closed the connection for good — restart this session to reconnect.");
     });
   }
 
   pi.on("session_start", async () => {
+    gaveUp = false;
     try {
       nc = await connect(NATS_CONNECT_OPTIONS);
       connected = true;
@@ -532,6 +545,7 @@ export default function bridgeExtension(pi: ExtensionAPI) {
       // Must run AFTER subscribing so we receive the `here` responses.
       publishRegistry("who-there");
     } catch (err) {
+      gaveUp = !nc;
       // Pi only connects to NATS — it never starts it (the Claude/MCP side does, via its
       // bundled auto-start). So a failure here almost always means no server is up. Print
       // a clear, actionable hint instead of a raw stack trace.
@@ -668,7 +682,7 @@ export default function bridgeExtension(pi: ExtensionAPI) {
         const error = {
           ...(action === "send" ? { ok: false } : {}),
           connected: false,
-          error: "Not connected to NATS. The bridge is down, so who is online is unknown; it reconnects automatically. Try again later.",
+          error: notConnectedError(),
         };
         return {
           content: [{ type: "text", text: JSON.stringify(error) }],
@@ -717,10 +731,8 @@ export default function bridgeExtension(pi: ExtensionAPI) {
         const recipient = type === "room" ? undefined : resolveAgent(target);
         const subject = type === "room" ? sub.room(target) : sub.dm(recipient?.agentId ?? target);
         if (!publish(subject, encode({ from: agentId, content: message, timestamp: Date.now() }))) {
-          return {
-            content: [{ type: "text", text: JSON.stringify({ ok: false, connected: false, error: "NATS connection is closed" }) }],
-            details: { ok: false, connected: false, error: "NATS connection is closed" },
-          };
+          const error = { ok: false, connected: false, error: notConnectedError() };
+          return { content: [{ type: "text", text: JSON.stringify(error) }], details: error };
         }
         // `ok` only means published: NATS accepts messages nobody receives.
         const result: Record<string, unknown> = { ok: true, sent: to, from: agentId };
