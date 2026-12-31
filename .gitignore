@@ -35,3 +35,10 @@ coverage/
 # Temporary
 tmp/
 temp/
+
+# Rust
+target/
+
+# Staged npm packages. The other dist/ is source: launchers at paths users have registered.
+npm/dist/
+!npm/bridge-harness/dist/

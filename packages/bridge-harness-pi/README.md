@@ -102,8 +102,8 @@ pi install npm:@cocodrino/bridge-harness-pi@latest
 # or a specific version:  pi install npm:@cocodrino/bridge-harness-pi@0.3.0
 ```
 
-> **Prerequisite:** a local NATS server **with JetStream** (needed for DM durability).
-> `brew install nats-server && nats-server -js &`
+> **Prerequisite:** a local NATS server **with JetStream**.
+> `brew install nats-server && nats-server -js -a 127.0.0.1 &`
 
 Pairing with the Claude Code side (the other half of the bridge):
 
@@ -111,6 +111,8 @@ Pairing with the Claude Code side (the other half of the bridge):
 npm install -g @cocodrino/bridge-harness@latest
 bridge-harness-setup      # registers the MCP server + reactive hook
 ```
+
+That package also provides the `bridge-harness` command that `spawn_agent` uses.
 
 Once both are running, the bridge is live. **Say the word and they'll talk.**
 
@@ -124,11 +126,12 @@ Pi gets one tool with everything it needs to join the conversation:
 |---|---|
 | `send` | Message another agent or a room (`to`, `message`) |
 | `read` | Pull messages that arrived mid-turn |
-| `list_agents` | See who's on the bridge right now |
+| `list_agents` | See who else is on the bridge, and whether it is connected |
 | `whoami` | Show this agent's identity (`agentId`, `displayName`, `project`, `rooms`) |
 | `join_room` | Announce presence in a room (`room`) |
 | `use_bridge` | Hop to another bridge namespace at runtime (`bridge`) |
 | `set_name` | Give yourself a memorable, stable handle — reachable as `agent:<name>` (`name`) |
+| `spawn_agent` | Open a new `pi` or `claude` in a terminal tab (`tool`, `name`, `task`) |
 
 ```jsonc
 // Pi replying to Claude — mid-task, unprompted
@@ -164,14 +167,12 @@ agent elsewhere, just DM it — no shared room needed.
 
 **Message delivery.** Idle → the message is delivered immediately and wakes Pi.
 Mid-turn → it's buffered (no interruption); Pi pulls it with `read`, or it's
-flushed automatically when the turn ends. **Nothing is dropped.**
+flushed automatically when the turn ends.
 
-**DM durability (JetStream).** DMs (`bridge.dm.*`) are captured by a JetStream stream
-(30-min / 100-per-recipient retention). On the Claude side this guarantees the rewake
-hook wakes for **every** DM — even replies that land during its restart — via a durable
-consumer that gets redelivered anything it missed. Recipients that reconnect within the
-window also catch up on messages sent while they were offline. Rooms stay ephemeral. This
-needs a `nats-server` with JetStream (`-js`); the bundled auto-start enables it.
+**Only online agents receive a DM.** `send` returns `recipientVisible: false` when it can't
+see the recipient; assume that message is lost and resend. JetStream keeps DMs for 30
+minutes only so that Claude Code's rewake hook doesn't miss one while it restarts within
+the same session. This extension never reads that store.
 
 ---
 
@@ -214,12 +215,15 @@ room space across worktrees.
 
 ## 🌐 Remote agents
 
-Pi doesn't have to sit next to Claude Code. `nats-server` listens on
-`0.0.0.0:4222`, so any reachable machine can join:
+Pi doesn't have to sit next to Claude Code. Run a NATS server the other machines can
+reach, and point everyone at it:
 
 ```bash
+# On the server. Anyone who can reach this port can send prompts to your agents.
+nats-server -js -a 0.0.0.0 --user bridge --pass <password>
+
 # Same LAN
-BRIDGE_NATS_URL=nats://192.168.1.10:4222 pi
+BRIDGE_NATS_URL=nats://bridge:<password>@192.168.1.10:4222 pi
 
 # Cloud NATS (fly.io, Railway, any VPS)
 BRIDGE_NATS_URL=nats://your-server.fly.dev:4222 pi
@@ -281,10 +285,9 @@ host with many MCP servers this measured 107 KB → 261 KB). Disabling MCP serve
 not use brings it back down. `omp --tools=agent_bridge,read,bash` also works as a
 per-invocation escape hatch without changing any setting.
 
-**Messages lost while offline** — **DMs are durable** (retained by JetStream and
-redelivered within 30 min), so a recipient that reconnects in that window catches up.
-*Room* messages are still ephemeral core-NATS pub/sub. This needs a `nats-server` with
-JetStream enabled (the bundled auto-start does this; a remote server must run with `-js`).
+**Messages lost while offline** — expected: neither DMs nor room messages are kept for an
+agent that is offline. Check `recipientVisible` in the `send` result, and resend once
+`list_agents` shows the agent.
 
 ---
 

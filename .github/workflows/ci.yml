@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NATS_VERSION: v2.12.2
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nats-server
+        run: |
+          go install "github.com/nats-io/nats-server/v2@$NATS_VERSION"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked
+      - run: npm ci --prefix packages/bridge-harness-pi
+      - run: bun test tests
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { platform: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { platform: darwin-x64, os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # Static binaries on Linux, so they run on any distribution.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          echo "CC_$(echo ${{ matrix.target }} | tr - _)=musl-gcc" >> "$GITHUB_ENV"
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: |
+          node npm/stage.mjs ${{ matrix.platform }} target/${{ matrix.target }}/release
+          node npm/stage.mjs
+          mkdir packed
+          npm pack --pack-destination packed ./npm/dist/bridge-harness-${{ matrix.platform }}
+      - name: Install the packages and run them
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          npm install -g --omit=optional ./packed/*.tgz "$(npm pack --silent ./npm/dist/bridge-harness)"
+          HOME=$(mktemp -d) bridge-harness-skills --all
+          bridge-harness 2>&1 | grep -q Usage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.platform }}
+          path: packed/*.tgz
+
+  # Tagging vX.Y.Z drafts a GitHub release holding every npm tarball.
+  # Publishing to npm needs a 2FA code, so it stays manual: see CLAUDE.md.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          path: packed
+          merge-multiple: true
+      - run: |
+          node npm/stage.mjs
+          test "v$(node -p "require('./npm/bridge-harness/package.json').version")" = "$GITHUB_REF_NAME"
+          npm pack --pack-destination packed ./npm/dist/bridge-harness ./packages/bridge-harness-pi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md packed/*.tgz
+        env:
+          GH_TOKEN: ${{ github.token }}

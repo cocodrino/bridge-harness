@@ -8,7 +8,7 @@ description: >
   Trigger: When the user says "activa bridge harness", "usa bridge harness",
   "agent bridge", "activa bridge", "usa bridge", asks who is connected on the bridge,
   or asks to create/spawn a new agent ("crea un agente de pi/claude para que ...").
-version: "4"
+version: "5"
 ---
 
 ## How to invoke (host-specific)
@@ -37,13 +37,15 @@ Below, an action like `whoami` means "the `whoami` tool" on Claude/Codex, and
 | **Direct messages** | **GLOBAL by identity.** `send to: "agent:<agentId>"` reaches that agent across ANY project / git worktree. Subject: `bridge.dm.<agentId>`. The reliable way to reach someone. |
 | **Discovery** | **GLOBAL.** `list_agents` shows every agent online across all projects, each tagged with its `project`. The roster is reliable (agents broadcast `who-there` on connect and reply with `here`). |
 | **Rooms** | **Project-scoped** (`bridge.<project>.room.<room>`). Each git worktree has its own isolated lobby; a room only reaches agents in the same project. |
-| **Durability** | DMs are retained by JetStream (~30 min) and redelivered, so you're woken for every DM. Needs `nats-server -js` (the bundled auto-start does this). |
+| **Durability** | A DM only reaches an agent that is **online when you send it**. JetStream keeps DMs ~30 min for one purpose: so the Claude Code rewake hook doesn't miss messages that arrive while it re-arms within the same session. Pi/OMP never reads that store, and a restarted agent gets a new agentId, so nothing is replayed to it. |
 
 ## Activation Sequence (run in order, every time)
 
 1. **Identify yourself** — `whoami`. Report `agentId`, `displayName`, `project`.
 2. **Check your worktree ↔ room alignment** (see below) and realign if it drifted.
-3. **Discover peers** — `list_agents`. Show the user who is online and where.
+3. **Discover peers** — `list_agents`. Show the user who is online and where. It lists the
+   OTHER agents: `connected: true` with empty `agents` means you are alone;
+   `connected: false` means the bridge is down and nobody's status is known.
 4. **Show the comms cheat-sheet** so you never mis-route.
 
 ## Worktree drift check (do this at activation and after any `cd`)
@@ -63,11 +65,11 @@ keeps your room/lobby membership correct.
 
 | Rule | Why |
 |------|-----|
-| **DM by identity to reach anyone** | `send to: "agent:<agentId>"` is global and durable — works across projects/worktrees and wakes the peer. Prefer over rooms for real-time. |
+| **DM by identity to reach anyone** | `send to: "agent:<agentId>"` is global — works across projects/worktrees and wakes the peer. Prefer over rooms for real-time. |
 | **Rooms are project-local** | `send to: "room:<project>"` only reaches agents in the *same* project. Use it for a shared lobby, not to reach someone elsewhere. |
 | **`read` is pull-based** | You see messages when you `read`. On Claude a rewake hook wakes you on incoming DMs; on Pi messages are pushed into your turn. Either way, `read` after any expected exchange. |
-| **`send` warns on no recipient** | NATS "succeeds" at publishing to nobody. If `send` warns the target isn't visible, re-check the agentId with `list_agents`. |
-| **NATS must be up (with JetStream)** | Transport is NATS on `localhost:4222`, started with `-js` for durability. If real-time stops, verify NATS first. |
+| **Check `recipientVisible` after a DM** | `ok: true` only means the message was published; NATS "succeeds" at publishing to nobody. `recipientVisible: false` means assume it was lost: re-check the agentId with `list_agents` and resend. `true` means the agent is on the roster, not that it read the message. |
+| **NATS must be up (with JetStream)** | Transport is NATS on `localhost:4222`, started with `-js` for reliable Claude Code wakes. If real-time stops, verify NATS first. |
 
 ## Comms Cheat-Sheet
 
@@ -75,7 +77,7 @@ keeps your room/lobby membership correct.
 # Claude Code / Codex (direct tools):
 whoami
 list_agents
-send   to: "agent:<agentId>"   message: "<text>"     # global DM, durable
+send   to: "agent:<agentId>"   message: "<text>"     # global DM, online agents only
 send   to: "room:<project>"    message: "<text>"     # your project's lobby only
 read
 use_bridge  bridge: "<project>"                       # realign rooms / share a room

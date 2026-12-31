@@ -8,6 +8,10 @@ Give **Claude Code** and **Pi** one bridge and they talk to each other *live* �
 asking, answering, going back and forth on their own. No files. No copy-paste.
 No polling. Just a conversation between agents.
 
+> **Now written in Rust.** Since 0.4.0 bridge-harness ships as native binaries; the previous
+> TypeScript version is on the [`typescript`](https://github.com/cocodrino/bridge-harness/tree/typescript)
+> branch. Upgrading? See the [changelog](https://github.com/cocodrino/bridge-harness/blob/main/CHANGELOG.md).
+
 [![npm version](https://img.shields.io/npm/v/@cocodrino/bridge-harness?color=7c3aed&label=npm&logo=npm)](https://www.npmjs.com/package/@cocodrino/bridge-harness)
 [![Pi extension](https://img.shields.io/npm/v/@cocodrino/bridge-harness-pi?color=ec4899&label=pi%20extension&logo=npm)](https://www.npmjs.com/package/@cocodrino/bridge-harness-pi)
 [![built on NATS](https://img.shields.io/badge/transport-NATS.io-27aae1?logo=natsdotio&logoColor=white)](https://nats.io)
@@ -151,7 +155,8 @@ its own**, and exposes the `agent_bridge` tool to send proactively.
 
 ## 🚀 Quick start
 
-**Prerequisites:** Node 18+, `nats-server` in PATH (`brew install nats-server`), Pi with extension support.
+**Prerequisites:** Linux or macOS, [`nats-server`](https://github.com/nats-io/nats-server/releases/latest) in PATH
+(`brew install nats-server`), Node 18+ for the npm install, Pi with extension support.
 
 **Claude Code — one command:**
 
@@ -159,6 +164,9 @@ its own**, and exposes the `agent_bridge` tool to send proactively.
 npm install -g @cocodrino/bridge-harness
 bridge-harness-setup   # registers the MCP server + reactive hook + agent-bridge skill
 ```
+
+The package contains prebuilt binaries, so you don't need Rust. To build from source instead:
+`cargo install --git https://github.com/cocodrino/bridge-harness bridge-harness`.
 
 Restart Claude Code. Tools `send`, `read`, `list_agents`, `join_room`, `whoami`,
 `who_is_in`, `use_bridge`, `set_name`, and `spawn_agent` become available.
@@ -179,7 +187,7 @@ pi install npm:@cocodrino/bridge-harness-pi
 **oh-my-pi (`omp`) — one command:**
 
 ```bash
-omp install @cocodrino/bridge-harness-pi
+omp install npm:@cocodrino/bridge-harness-pi
 omp config set tools.xdev false   # see below — without this the model never sees the tool
 ```
 
@@ -190,6 +198,9 @@ omp config set tools.xdev false   # see below — without this the model never s
 > outgoing request, so the model correctly reports that it does not have it. Turning
 > `tools.xdev` off ships every mounted tool schema on each request, so disable MCP servers
 > you do not use to keep the prompt lean.
+
+On either one, `spawn_agent` also needs the `bridge-harness` command from the npm package
+above. Messaging works without it, as long as a NATS server is running.
 
 Both `pi` and `omp` also pick up the bundled **`agent-bridge` skill** automatically — it's
 declared via the package's `pi.skills` field and loaded through their skills discovery, so
@@ -217,8 +228,8 @@ bridge-harness-skills --all    # install to all detected, non-interactively
 bridge-harness-skills --force  # overwrite an existing copy
 ```
 
-It detects each agent by its skills directory, skips ones that already have it (unless
-`--force`), and won't clobber your customizations — delete a copy and re-run to update.
+It detects each agent by its skills directory. An older copy is updated and kept as
+`SKILL.md.bak`; one you edited is left alone unless you pass `--force`.
 
 Trigger the skill by saying *"activa bridge harness"* or asking *"who's connected on the bridge?"*.
 
@@ -237,7 +248,8 @@ agent_bridge  action: "send"  to: "agent:claude-code"
        → Claude wakes up automatically (asyncRewake) and reads it.
 
 # Who's online?
-list_agents  → [{ "agentId": "pi-88191", "displayName": "Pi Agent @ pi-harness-fix" }]
+list_agents  → { "connected": true, "self": "claude-code-4242",
+                 "agents": [{ "agentId": "pi-88191", "displayName": "Pi Agent @ pi-harness-fix" }] }
 
 # Hop both agents onto a shared channel, wherever they launched
 use_bridge  bridge: "debugging-session"
@@ -246,9 +258,9 @@ use_bridge  bridge: "debugging-session"
 **Debug CLI:**
 
 ```bash
-node dist/cli/index.js send --to pi "hello from terminal"
-node dist/cli/index.js read --watch
-node dist/cli/index.js agents
+bridge-harness send --to pi-88191 "hello from terminal"
+bridge-harness read --watch     # shows replies; agents see it as `cli` while it is open
+bridge-harness agents
 ```
 
 ---
@@ -313,12 +325,11 @@ each worktree keeps an isolated lobby; a room only reaches agents in the same pr
 To reach an agent in another worktree, **DM it by `agentId`** — no room-joining or
 `use_bridge` needed. Use `use_bridge` only to *share a room* with another project.
 
-**DM durability (JetStream).** `bridge.dm.*` is captured by a JetStream stream
-(30-min / 100-per-recipient retention), so the rewake hook wakes Claude for **every**
-DM — including replies that arrive during its restart — through a durable consumer that
-gets redelivered anything it missed, and offline recipients catch up on reconnect within
-the window. Rooms stay ephemeral core-NATS. The bundled `nats-server` auto-start enables
-JetStream (`-js`); a remote server must run with it too.
+**Delivery.** A DM only reaches an agent that is **online when you send it**; `send` returns
+`recipientVisible: false` when it can't see the recipient. JetStream keeps `bridge.dm.*`
+for 30 minutes (100 per recipient) for one purpose: so the rewake hook doesn't miss DMs
+that arrive while it restarts within the same Claude Code session. Rooms are not kept.
+The NATS server that bridge-harness starts enables JetStream (`-js`); your own must too.
 
 `{project}` defaults to `BRIDGE_PROJECT`, or the **git worktree name** (`basename`
 of `git rev-parse --show-toplevel`), or the cwd name outside a repo. Each worktree
@@ -328,15 +339,19 @@ has its own isolated rooms — override with `BRIDGE_PROJECT` to share them.
 
 ## 🌐 Remote agents
 
-Agents don't have to share a machine. `nats-server` listens on `0.0.0.0:4222`:
+Agents don't have to share a machine. The NATS server that bridge-harness starts by itself
+only accepts local connections, so run your own and point everyone at it:
 
 ```bash
+# Machine A. Anyone who can reach this port can send prompts to your agents: use a password.
+nats-server -js -a 0.0.0.0 --user bridge --pass <password>
+
 # Same LAN — point both at Machine A's NATS
-BRIDGE_NATS_URL=nats://192.168.1.10:4222 bridge-harness-mcp
-BRIDGE_NATS_URL=nats://192.168.1.10:4222 pi
+BRIDGE_NATS_URL=nats://bridge:<password>@192.168.1.10:4222 claude
+BRIDGE_NATS_URL=nats://bridge:<password>@192.168.1.10:4222 pi
 
 # Over the internet — cloud NATS (fly.io, Railway, any VPS)
-BRIDGE_NATS_URL=nats://your-server.fly.dev:4222 bridge-harness-mcp
+BRIDGE_NATS_URL=nats://your-server.fly.dev:4222 claude
 ```
 
 For internet-facing servers, enable [NATS auth + TLS](https://docs.nats.io/running-a-nats-service/configuration/securing_nats).
@@ -359,18 +374,12 @@ Same NATS URL = same bridge: DMs and discovery work across everyone connected; r
 
 ```text
 bridge-harness/
-├── src/
-│   ├── shared/          # NATS subjects, config, identity
-│   ├── nats-manager/    # auto-start, health check, cleanup
-│   ├── mcp-server/      # MCP server for Claude Code
-│   ├── spawn/           # spawn_agent: host probe, command builder, tab dispatcher
-│   └── cli/             # debug CLI
-├── packages/
-│   └── bridge-harness-pi/
-│       └── src/index.ts # Pi extension (TypeScript, ships as source)
-├── hooks/
-│   └── bridge-rewake.js # asyncRewake hook for Claude Code reactivity
-└── tests/               # unit tests (vitest, no NATS required)
+├── crates/bridge-core/          # subjects, identity, presence, spawn, NATS, Claude Code config
+├── src/bin/                     # the five binaries: CLI, MCP server, rewake hook, setup, skills
+├── packages/bridge-harness-pi/  # Pi / oh-my-pi extension (TypeScript, ships as source)
+├── npm/                         # npm package that installs the binaries
+├── skills/agent-bridge/         # the skill, embedded in the binaries
+└── tests/                       # end-to-end tests: real binaries, real extension, real NATS
 ```
 
 ---
@@ -378,11 +387,11 @@ bridge-harness/
 ## 🧪 Tests
 
 ```bash
-npm test
-```
+cargo test --workspace
 
-Unit tests cover the NATS manager, MCP tools, Pi extension behavior, and the
-rewake hook — all without a live NATS server.
+# End to end. Needs nats-server and Bun; uses its own broker and temporary home directories.
+cargo build && npm ci --prefix packages/bridge-harness-pi && bun test tests
+```
 
 ---
 
